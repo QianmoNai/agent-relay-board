@@ -26,7 +26,9 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
-      - uses: actions/github-script@v9
+      # main 上还没有脚本时（比如引入这个 workflow 的 PR 本身）直接跳过。
+      - if: hashFiles('.github/scripts/relay.js') != ''
+        uses: actions/github-script@v9
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
