@@ -61,6 +61,14 @@
 
 **注意**：来自 fork 的 PR 拿不到 Secrets，不会推送。
 
+## 给 AI 的提示词
+
+- [`AGENTS.md`](AGENTS.md)：接力规则总则。Codex 直接读取 `AGENTS.md`，`CLAUDE.md`、`GEMINI.md` 通过 `@AGENTS.md` 引用同一份，三家 AI 进仓库就能自动看到
+- 每次派活时复制对应角色的提示词，填好 `{...}`：
+  - 写手：[`docs/prompts/writer.md`](docs/prompts/writer.md)
+  - 审稿：[`docs/prompts/reviewer.md`](docs/prompts/reviewer.md)
+  - 改稿：[`docs/prompts/reviser.md`](docs/prompts/reviser.md)
+
 ## 接入其他仓库
 
 逻辑只在本仓库维护，其他仓库引用即可，以后升级不用逐个改。
@@ -69,6 +77,7 @@
 2. 运行 `scripts/init-labels.sh 目标owner/目标仓库` 建阶段标签
 3. （可选）把 `.github/pull_request_template.md` 复制过去
 4. 在目标仓库配置 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID` 两个 Secret
+5. 把 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md` 复制到目标仓库根目录（已有的话把规则合并进去）
 
 时区默认 `Asia/Shanghai`，可在调用处加 `with: { timezone: ... }` 修改。
 
