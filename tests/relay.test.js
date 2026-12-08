@@ -199,3 +199,32 @@ test('syncProject：没有字段时自动创建；PR 已在看板里时复用条
   assert.strictEqual(o.calls[0][0], 'POST /users/QianmoNai/projectsV2/3/fields');
   assert.deepStrictEqual(o.calls[2], ['PATCH /users/QianmoNai/projectsV2/3/items/321', { fields: [{ id: 77, value: 'o1' }] }]);
 });
+
+const A = T.parseAssignments(TEMPLATE); // 一审 Codex，二审 Gemini
+
+test('一审的人重复发结论（评论 + 正式 review），不会被当成二审结论', () => {
+  const first = T.decideTransition({ kind: 'comment', currentLabel: '阶段:2-一审', body: '[Codex·审] 通过', actorIsOwner: true, assignments: A });
+  assert.strictEqual(first.next, '阶段:4-二审');
+  const dup = T.decideTransition({ kind: 'review', currentLabel: '阶段:4-二审', body: '[Codex·审] 通过', reviewState: 'commented', actorIsOwner: true, assignments: A });
+  assert.strictEqual(dup, null);
+  const gemini = T.decideTransition({ kind: 'review', currentLabel: '阶段:4-二审', body: '[Gemini·审] 通过', reviewState: 'commented', actorIsOwner: true, assignments: A });
+  assert.strictEqual(gemini.next, '阶段:5-待拍板');
+});
+
+test('写手“完成”也必须来自当前阶段负责人；名字不区分大小写', () => {
+  assert.strictEqual(T.decideTransition({ kind: 'comment', currentLabel: '阶段:1-起稿', body: '[Codex·写] 完成', assignments: A }), null);
+  assert.strictEqual(T.decideTransition({ kind: 'comment', currentLabel: '阶段:1-起稿', body: '[claude·写] 完成', assignments: A }).next, '阶段:2-一审');
+});
+
+test('卡片：没到的阶段不显示用时，被跳过的阶段标“跳过”', () => {
+  const at = (m) => new Date(Date.UTC(2026, 11, 9, 3, m)).toISOString();
+  // 复现 CAN 分析仪 PR 16：一审 → 二审 → 被误推到待拍板 → 手动改回二审
+  const timeline = T.computeTimeline([
+    { label: '阶段:1-起稿', at: at(12) }, { label: '阶段:2-一审', at: at(13) }, { label: '阶段:4-二审', at: at(20) },
+    { label: '阶段:5-待拍板', at: at(21) }, { label: '阶段:4-二审', at: at(41) },
+  ], at(45));
+  const card = T.renderCard({ current: '阶段:4-二审', merged: false, closed: false, timeline, commits: 1, reviews: [], comments: [], assignments: A, tz: 'Asia/Shanghai' });
+  assert.match(card, /✅ \| 改稿 \| Claude \| 跳过 \|/);
+  assert.match(card, /⬜ \| 拍板 \| 你 \|  \|/);
+  assert.match(card, /🔄 \| 二审 \| Gemini \| 12-09 11:20 开始 · 已用 5 分钟/);
+});
