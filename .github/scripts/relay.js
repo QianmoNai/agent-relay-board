@@ -85,18 +85,54 @@ function renderCard(state) {
   ].join('\n') + footer + '\n\n<sub>这条评论由 relay Action 自动维护，请勿手动编辑。</sub>';
 }
 
-// 根据事件决定要不要自动换阶段。返回新标签或 null。
-function decideTransition({ eventName, action, currentLabel, reviewState, reviewerIsOwner }) {
-  if (eventName === 'pull_request' && (action === 'opened' || action === 'reopened') && !currentLabel) {
-    return '阶段:1-起稿';
+// 解析发言的第一行：[名字·写] / [名字·审] 前缀，以及“完成 / 通过 / 需要修改”这类结论。
+function parseSignal(body) {
+  const first = (body || '').trim().split('\n')[0];
+  const m = first.match(/^\[([^\]·]+)·(写|审)\]\s*(.*)$/);
+  if (!m) return null;
+  const rest = m[3];
+  let verdict = null;
+  if (/^(完成[:：]?\s*)?(通过|LGTM|approve)/i.test(rest)) verdict = 'pass';
+  else if (/^(完成[:：]?\s*)?(需要修改|要求修改|需修改|request changes)/i.test(rest)) verdict = 'change';
+  else if (/^完成/.test(rest)) verdict = 'done';
+  return { agent: m[1].trim(), role: m[2] === '写' ? 'writer' : 'reviewer', verdict };
+}
+
+// 根据事件决定要不要自动换阶段。返回 { next, who } 或 null。
+// 输入：kind = 'opened' | 'review' | 'comment'；body；reviewState（仅 review）；actorIsOwner。
+function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner }) {
+  if (kind === 'opened') return currentLabel ? null : { next: '阶段:1-起稿', who: null };
+  if (kind !== 'review' && kind !== 'comment') return null;
+
+  const sig = parseSignal(body);
+
+  // 写手宣布完成：起稿 → 一审，改稿 → 二审。
+  if (sig && sig.role === 'writer' && sig.verdict === 'done') {
+    if (currentLabel === '阶段:1-起稿') return { next: '阶段:2-一审', who: sig.agent };
+    if (currentLabel === '阶段:3-改稿') return { next: '阶段:4-二审', who: sig.agent };
+    return null;
   }
-  if (eventName === 'pull_request_review' && action === 'submitted' && !reviewerIsOwner) {
-    if (currentLabel === '阶段:2-一审') {
-      return reviewState === 'approved' ? '阶段:4-二审' : '阶段:3-改稿';
-    }
-    if (currentLabel === '阶段:4-二审') return '阶段:5-待拍板';
+
+  if (currentLabel !== '阶段:2-一审' && currentLabel !== '阶段:4-二审') return null;
+
+  // 审稿结论。带 [名字·审] 前缀的一律算数（哪怕是用仓库主人的账号发的）；
+  // 没有前缀时，只有非仓库主人提交的正式 review 算数，主人自己的 review 视为拍板动作，不触发。
+  let verdict = null;
+  let who = null;
+  if (sig && sig.role === 'reviewer') {
+    who = sig.agent;
+    if (kind === 'review' && reviewState === 'approved') verdict = 'pass';
+    else if (kind === 'review' && reviewState === 'changes_requested') verdict = 'change';
+    else if (sig.verdict === 'pass') verdict = 'pass';
+    else if (sig.verdict === 'change' || sig.verdict === 'done') verdict = 'change';
+    else if (kind === 'review') verdict = 'change'; // 只留了意见的 review，按需要修改处理
+  } else if (!sig && kind === 'review' && !actorIsOwner) {
+    verdict = reviewState === 'approved' ? 'pass' : 'change';
   }
-  return null;
+  if (!verdict) return null;
+
+  if (currentLabel === '阶段:2-一审') return { next: verdict === 'pass' ? '阶段:4-二审' : '阶段:3-改稿', who, verdict };
+  return { next: '阶段:5-待拍板', who, verdict };
 }
 
 async function sendTelegram(text, { token, chatId, fetchImpl = fetch, core }) {
@@ -127,7 +163,7 @@ function buildMessage({ pr, newLabel, merged, closed, assignments, summary }) {
 async function run({ github, context, core, env = process.env }) {
   const { owner, repo } = context.repo;
   const payload = context.payload;
-  const number = payload.pull_request.number;
+  const number = payload.pull_request ? payload.pull_request.number : payload.issue.number;
   const tz = env.RELAY_TZ || 'Asia/Shanghai';
 
   const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
@@ -150,26 +186,31 @@ async function run({ github, context, core, env = process.env }) {
   // 2. 自动换阶段。用 GITHUB_TOKEN 改的标签不会再触发新的 workflow，所以卡片和推送在这里一起做。
   const currentLabel = current.length ? current[current.length - 1] : null;
   const review = payload.review;
-  const next = decideTransition({
-    eventName: context.eventName,
-    action: payload.action,
+  const comment = context.eventName === 'issue_comment' ? payload.comment : null;
+  let kind = null;
+  if (context.eventName === 'pull_request' && (payload.action === 'opened' || payload.action === 'reopened')) kind = 'opened';
+  if (context.eventName === 'pull_request_review' && payload.action === 'submitted') kind = 'review';
+  if (comment && payload.action === 'created') kind = 'comment';
+  const actor = (review || comment || {}).user;
+  const decision = decideTransition({
+    kind,
     currentLabel,
+    body: (review || comment || {}).body,
     reviewState: review && review.state,
-    reviewerIsOwner: review && review.user.login === owner,
+    actorIsOwner: !!actor && actor.login === owner,
   });
-  if (next && next !== currentLabel) {
+  if (decision && decision.next !== currentLabel) {
+    const next = decision.next;
     for (const old of current) {
       await github.rest.issues.removeLabel({ owner, repo, issue_number: number, name: old }).catch(() => {});
     }
     await github.rest.issues.addLabels({ owner, repo, issue_number: number, labels: [next] });
     current = [next];
     notifyLabel = next;
-    if (review) {
-      const stateText = { approved: '通过', changes_requested: '要求修改', commented: '留了意见' }[review.state] || review.state;
-      summary = `${review.user.login} 提交了审查：${stateText}`;
-    } else {
-      summary = '新 PR 已开出';
-    }
+    const by = decision.who || (actor && actor.login);
+    if (kind === 'opened') summary = '新 PR 已开出';
+    else if (decision.verdict) summary = `${by} 审完：${decision.verdict === 'pass' ? '通过' : '需要修改'}`;
+    else summary = `${by} 表示已完成`;
   }
 
   // 3. 收集卡片需要的数据。
@@ -214,4 +255,4 @@ async function run({ github, context, core, env = process.env }) {
 }
 
 module.exports = run;
-module.exports._test = { parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER };
+module.exports._test = { parseSignal, parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER };

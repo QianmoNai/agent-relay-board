@@ -1,0 +1,23 @@
+name: test
+
+on:
+  pull_request:
+    paths: ['.github/scripts/**', 'tests/**', '.github/pull_request_template.md', '.github/workflows/test.yml']
+  push:
+    branches: [main]
+    paths: ['.github/scripts/**', 'tests/**', '.github/pull_request_template.md', '.github/workflows/test.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node --test tests/*.test.js

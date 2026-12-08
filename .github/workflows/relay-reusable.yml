@@ -1,0 +1,43 @@
+name: relay-reusable
+
+# 可复用的接力流程。其他仓库只需要一个很短的调用文件，见 examples/relay.yml。
+# 脚本永远从 QianmoNai/agent-relay-board 的 main 取，改一处所有仓库同步生效。
+on:
+  workflow_call:
+    inputs:
+      timezone:
+        description: 卡片里显示时间用的时区
+        type: string
+        default: Asia/Shanghai
+      relay-ref:
+        description: 使用 agent-relay-board 的哪个分支或标签
+        type: string
+        default: main
+    secrets:
+      TELEGRAM_BOT_TOKEN:
+        required: false
+      TELEGRAM_CHAT_ID:
+        required: false
+
+jobs:
+  relay:
+    # issue_comment 也会发给普通 issue，只处理 PR 上的评论。
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: QianmoNai/agent-relay-board
+          ref: ${{ inputs.relay-ref }}
+          path: .relay
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - uses: actions/github-script@v9
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RELAY_TZ: ${{ inputs.timezone }}
+        with:
+          script: |
+            const run = require(`${process.env.GITHUB_WORKSPACE}/.relay/.github/scripts/relay.js`);
+            await run({ github, context, core });

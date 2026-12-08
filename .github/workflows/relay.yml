@@ -1,11 +1,14 @@
 name: relay
 
-# 换阶段时：自动改标签、更新 PR 里的置顶进度卡片、推送 Telegram。
+# 多 AI 接力流程：自动换阶段、更新 PR 里的进度卡片、推送 Telegram。
+# 本仓库直接引用同目录下的可复用 workflow；其他仓库请用 examples/relay.yml。
 on:
   pull_request:
     types: [opened, reopened, labeled, unlabeled, synchronize, edited, closed]
   pull_request_review:
     types: [submitted]
+  issue_comment:
+    types: [created]
 
 permissions:
   contents: read
@@ -13,27 +16,10 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: relay-${{ github.event.pull_request.number }}
+  group: relay-${{ github.event.pull_request.number || github.event.issue.number }}
   cancel-in-progress: false
 
 jobs:
   relay:
-    runs-on: ubuntu-latest
-    steps:
-      # 只取目标分支上的脚本，PR 里改脚本不会影响这次运行。
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.base.sha }}
-          sparse-checkout: .github/scripts
-          persist-credentials: false
-      # main 上还没有脚本时（比如引入这个 workflow 的 PR 本身）直接跳过。
-      - if: hashFiles('.github/scripts/relay.js') != ''
-        uses: actions/github-script@v9
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          RELAY_TZ: Asia/Shanghai
-        with:
-          script: |
-            const run = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/relay.js`);
-            await run({ github, context, core });
+    uses: ./.github/workflows/relay-reusable.yml
+    secrets: inherit
