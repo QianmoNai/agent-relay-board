@@ -28,15 +28,44 @@
 
 1. **GitHub App（手机 + 电脑）**：打开 PR 推送通知，PR 时间线就是完整过程。
 2. **GitHub Projects 看板**：列按阶段分（起稿 / 一审 / 改稿 / 二审 / 待拍板 / 完成），标签变化时卡片移列。
-3. **进度卡片 + IM 推送**（阶段 2，待做）：Action 维护一条置顶进度评论，并把换阶段消息推送到 IM。
+3. **进度卡片 + Telegram 推送**：`relay` Action 在每个 PR 里维护一条进度评论（同一条反复更新，不刷屏），换阶段时推送到 Telegram。
 
 ## 落地计划
 
 - [x] 阶段 0：仓库、阶段标签、PR 模板
 - [ ] 阶段 1：手动接力，手动改标签，用 App + 看板观察
-- [ ] 阶段 2：自动进度卡片 + IM 推送（IM 待定）
+- [x] 阶段 2：自动进度卡片 + Telegram 推送
 - [ ] 阶段 3：多模型自动审稿（可选）
 - [ ] 阶段 4：专属仪表盘（可选）
+
+## 自动化（relay Action）
+
+文件：`.github/workflows/relay.yml` + `.github/scripts/relay.js`
+
+**会自动做的事**
+- PR 开出时没有阶段标签 → 自动加 `阶段:1-起稿`
+- 手动加某个阶段标签 → 自动去掉其他阶段标签，只保留这一个
+- 处于 `阶段:2-一审` 时有人提交 review：“通过”进入 `阶段:4-二审`，“要求修改”或“留意见”进入 `阶段:3-改稿`
+- 处于 `阶段:4-二审` 时有人提交 review → 进入 `阶段:5-待拍板`
+- 仓库主人自己提交的 review 不会触发自动换阶段
+- 每次有变化都更新 PR 里的进度卡片；换阶段、合并、关闭时推送 Telegram
+
+**负责方从哪来**：读 PR 描述里“本轮分工”表格，改表格就能换人。审稿意见数按评论前缀 `[名字·审]` 统计。
+
+**时区**：卡片里的时间默认按 `Asia/Shanghai`，在 workflow 的 `RELAY_TZ` 里改。
+
+**注意**：起稿 → 一审、改稿 → 二审 这两步需要手动改标签（AI 在评论里说“写完了”之后，由它或你把标签换掉）。来自 fork 的 PR 拿不到 Secrets，不会推送。
+
+## 配置 Telegram 推送
+
+1. 在 Telegram 里找 [@BotFather](https://t.me/BotFather)，发送 `/newbot`，按提示起名，拿到 **bot token**（形如 `123456:ABC-...`）。
+2. 打开和新机器人的对话，随便发一条消息。
+3. 浏览器打开 `https://api.telegram.org/bot<你的token>/getUpdates`，在返回结果里找 `"chat":{"id":...}`，这个数字就是 **chat id**。（想推到群里：先把机器人拉进群、在群里发条消息，再看 getUpdates，群的 id 是负数。）
+4. 打开仓库 **Settings → Secrets and variables → Actions → New repository secret**，添加两个：
+   - `TELEGRAM_BOT_TOKEN`：第 1 步的 token
+   - `TELEGRAM_CHAT_ID`：第 3 步的 id
+
+没配置这两个 Secret 时，Action 只更新进度卡片，不推送。
 
 ## 工具
 
