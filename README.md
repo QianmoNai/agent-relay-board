@@ -56,10 +56,26 @@
 - 正式 review 的“Approve / Request changes”状态优先于文字结论；只留意见的 review 按“需要修改”处理
 - 没有前缀的 review：别人提交的照样算数；仓库主人自己提交的视为拍板，不触发
 - 任何评论、提交、标签变化都会刷新进度卡片；换阶段、合并、关闭时推送 Telegram
+- 进度卡片显示每个阶段的开始时间、用时，以及总用时和改稿轮数
+- 进度卡片显示每个阶段的开始时间、用时，以及总用时和改稿轮数
 
 **负责方从哪来**：读 PR 描述里“本轮分工”表格，改表格就能换人。
 
 **注意**：来自 fork 的 PR 拿不到 Secrets，不会推送。
+
+## 配置 Projects 看板（可选）
+
+relay 会把每个 PR 自动加进同一个看板，并按阶段移动到 起稿 / 一审 / 改稿 / 二审 / 待拍板 / 完成 / 已关闭 列。一个看板可以同时管多个仓库。
+
+1. 打开 [你的 Projects](https://github.com/QianmoNai?tab=projects)，点 **New project**，选 **Board**，起个名字。创建后网址里 `/projects/` 后面的数字就是**看板编号**
+2. 打开 [新建经典 token](https://github.com/settings/tokens/new)，勾选 **`project`** 权限，有效期自选，生成后复制（用户名下的看板只支持经典 token）
+3. 在每个接入的仓库：
+   - **Settings → Secrets and variables → Actions → Secrets**：新建 `RELAY_PROJECT_TOKEN`，填上一步的 token
+   - 同一页切到 **Variables**：新建 `RELAY_PROJECT_NUMBER`，填看板编号
+4. 随便触发一次（比如在某个 PR 下发条评论），relay 会在看板里自动建好“接力阶段”字段和各列
+5. 打开看板右上角的视图设置，把 **Column by** 改成 **接力阶段**
+
+没配置这两项时跳过看板同步；同步失败只在日志里警告，不影响卡片和推送。
 
 ## 给 AI 的提示词
 

@@ -18,6 +18,9 @@ on:
         required: false
       TELEGRAM_CHAT_ID:
         required: false
+      RELAY_PROJECT_TOKEN:
+        description: 经典 PAT（project 权限），用于同步 Projects 看板
+        required: false
 
 jobs:
   relay:
@@ -37,7 +40,11 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RELAY_TZ: ${{ inputs.timezone }}
+          # 看板：在调用方仓库的 Settings → Variables 里配置 RELAY_PROJECT_NUMBER（可选 RELAY_PROJECT_OWNER）
+          RELAY_PROJECT_TOKEN: ${{ secrets.RELAY_PROJECT_TOKEN }}
+          RELAY_PROJECT_NUMBER: ${{ vars.RELAY_PROJECT_NUMBER }}
+          RELAY_PROJECT_OWNER: ${{ vars.RELAY_PROJECT_OWNER }}
         with:
           script: |
             const run = require(`${process.env.GITHUB_WORKSPACE}/.relay/.github/scripts/relay.js`);
-            await run({ github, context, core });
+            await run({ github, context, core, getOctokit });

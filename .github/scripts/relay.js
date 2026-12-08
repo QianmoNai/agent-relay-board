@@ -47,34 +47,72 @@ function countReviewNotes(agent, reviews, comments) {
   return reviews.filter((r) => hit(r.body)).length + comments.filter((c) => hit(c.body)).length;
 }
 
-// state: { current, merged, closed, mergedAt, closedAt, enteredAt: {label: iso}, commits, reviews, comments, assignments, tz }
+function formatDuration(ms) {
+  const min = Math.floor(ms / 60000);
+  if (min < 1) return '不到 1 分钟';
+  if (min < 60) return `${min} 分钟`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return min % 60 ? `${h} 小时 ${min % 60} 分` : `${h} 小时`;
+  const d = Math.floor(h / 24);
+  return h % 24 ? `${d} 天 ${h % 24} 小时` : `${d} 天`;
+}
+
+// 把阶段标签的进入记录整理成：每个阶段第一次进入的时间、累计用时、进入次数。
+// entries: [{ label, at }]，endIso：流程结束（合并/关闭）或当前时间。
+function computeTimeline(entries, endIso) {
+  const sorted = entries.filter((e) => STAGE_LABELS.includes(e.label)).sort((x, y) => new Date(x.at) - new Date(y.at));
+  const runs = [];
+  for (const e of sorted) {
+    if (runs.length && runs[runs.length - 1].label === e.label) continue;
+    runs.push(e);
+  }
+  const firstAt = {};
+  const spent = {};
+  const visits = {};
+  runs.forEach((r, i) => {
+    const until = i + 1 < runs.length ? runs[i + 1].at : endIso;
+    if (!firstAt[r.label]) firstAt[r.label] = r.at;
+    spent[r.label] = (spent[r.label] || 0) + Math.max(0, new Date(until) - new Date(r.at));
+    visits[r.label] = (visits[r.label] || 0) + 1;
+  });
+  const total = runs.length ? Math.max(0, new Date(endIso) - new Date(runs[0].at)) : 0;
+  return { firstAt, spent, visits, total };
+}
+
+// state: { current, merged, closed, mergedAt, closedAt, timeline, commits, reviews, comments, assignments, tz }
 function renderCard(state) {
-  const { current, merged, closed, enteredAt, assignments, tz } = state;
+  const { current, merged, closed, timeline, assignments, tz } = state;
   const cur = stageIndexOf(current);
   const rows = STAGES.map((s, i) => {
     const who = assignments[s.key];
     let icon;
-    let detail = '';
     if (merged) icon = '✅';
     else if (closed) icon = i < cur ? '✅' : i === cur ? '⛔' : '⬜';
     else icon = i < cur ? '✅' : i === cur ? '🔄' : '⬜';
 
-    if (icon !== '⬜') {
-      const t = formatTime(enteredAt[s.label], tz);
-      if (t) detail = `${t} 开始`;
+    const parts = [];
+    const first = timeline.firstAt[s.label];
+    if (icon !== '⬜' && first) parts.push(`${formatTime(first, tz)} 开始`);
+    if (s.key === '拍板' && merged) parts.length = 0;
+    if (timeline.spent[s.label] !== undefined && !(s.key === '拍板' && merged)) {
+      parts.push(`${icon === '🔄' ? '已用' : '用时'} ${formatDuration(timeline.spent[s.label])}`);
     }
-    if (s.key === '起稿' && icon !== '⬜') detail += `${detail ? '，' : ''}共 ${state.commits} 个提交`;
+    if (s.key === '改稿' && (timeline.visits[s.label] || 0) > 1) parts.push(`共 ${timeline.visits[s.label]} 轮`);
+    if (s.key === '起稿' && icon !== '⬜') parts.push(`${state.commits} 个提交`);
     if ((s.key === '一审' || s.key === '二审') && icon !== '⬜') {
-      const n = countReviewNotes(who, state.reviews, state.comments);
-      detail += `${detail ? '，' : ''}${n} 条意见`;
+      parts.push(`${countReviewNotes(who, state.reviews, state.comments)} 条意见`);
     }
-    if (icon === '🔄') detail += `${detail ? '，' : ''}进行中`;
-    if (s.key === '拍板' && merged) detail = `${formatTime(state.mergedAt, tz)} 已合并`;
-    return `| ${icon} | ${s.key} | ${who} | ${detail} |`;
+    if (s.key === '拍板' && merged) parts.push(`${formatTime(state.mergedAt, tz)} 已合并`);
+    if (icon === '🔄') parts.push('进行中');
+    return `| ${icon} | ${s.key} | ${who} | ${parts.join(' · ')} |`;
   });
-  let footer = '';
-  if (closed && !merged) footer = `\n\n⛔ ${formatTime(state.closedAt, tz)} 已关闭，未合并。`;
-  if (cur === -1 && !merged && !closed) footer = '\n\n⚠️ 当前没有阶段标签。';
+
+  const rounds = timeline.visits['阶段:3-改稿'] || 0;
+  const summary = [`总用时 ${formatDuration(timeline.total)}`, `改稿 ${rounds} 轮`];
+  if (!merged && !closed) summary[0] = `已进行 ${formatDuration(timeline.total)}`;
+  let footer = `\n\n⏱️ ${summary.join('，')}`;
+  if (closed && !merged) footer += `\n\n⛔ ${formatTime(state.closedAt, tz)} 已关闭，未合并。`;
+  if (cur === -1 && !merged && !closed) footer += '\n\n⚠️ 当前没有阶段标签。';
   return [
     CARD_MARKER,
     '### 📋 流程进度',
@@ -135,6 +173,70 @@ function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner 
   return { next: '阶段:5-待拍板', who, verdict };
 }
 
+// ---- GitHub Projects 看板同步 ----
+// 用户名下的 Projects 只能用经典 PAT（project 权限）访问，所以单独用 RELAY_PROJECT_TOKEN 建一个客户端。
+const BOARD_FIELD_NAMES = ['接力阶段', 'Status', '状态'];
+const BOARD_COLUMNS = ['起稿', '一审', '改稿', '二审', '待拍板', '完成', '已关闭'];
+
+function boardColumnFor({ current, merged, closed }) {
+  if (merged) return '完成';
+  if (closed) return '已关闭';
+  const i = stageIndexOf(current);
+  if (i === -1) return null;
+  return i === 4 ? '待拍板' : STAGES[i].key;
+}
+
+function optionName(o) {
+  return typeof o.name === 'string' ? o.name : (o.name && (o.name.raw || o.name.html)) || '';
+}
+
+// 在看板字段里找到对应列；“已关闭”没有时退回“完成”。
+function pickOption(field, column) {
+  const opts = field.options || [];
+  const find = (n) => opts.find((o) => optionName(o).trim() === n);
+  return find(column) || (column === '已关闭' ? find('完成') : null) || null;
+}
+
+async function syncProject({ octokit, projectOwner, projectNumber, pr, column, core }) {
+  const base = `/users/${projectOwner}/projectsV2/${projectNumber}`;
+  const fields = await octokit.paginate(`GET ${base}/fields`, { per_page: 100 });
+  let field = null;
+  for (const name of BOARD_FIELD_NAMES) {
+    field = fields.find((f) => f.name === name && f.data_type === 'single_select' && pickOption(f, column));
+    if (field) break;
+  }
+  if (!field && !fields.some((f) => f.name === '接力阶段')) {
+    const { data } = await octokit.request(`POST ${base}/fields`, {
+      name: '接力阶段',
+      data_type: 'single_select',
+      single_select_options: BOARD_COLUMNS.map((name, i) => ({
+        name, color: ['GRAY', 'YELLOW', 'ORANGE', 'PURPLE', 'BLUE', 'GREEN', 'RED'][i], description: '',
+      })),
+    });
+    field = data;
+    core.info('看板里还没有“接力阶段”字段，已自动创建。');
+  }
+  const option = field && pickOption(field, column);
+  if (!option) {
+    core.warning(`看板里找不到名为“${column}”的列，请在“接力阶段”或 Status 字段里加上这个选项。`);
+    return;
+  }
+
+  // 加入看板（已在看板里时再查出原来的条目）。
+  let itemId = null;
+  try {
+    const { data } = await octokit.request(`POST ${base}/items`, { type: 'PullRequest', id: pr.id });
+    itemId = data.id;
+  } catch (e) {
+    const items = await octokit.paginate(`GET ${base}/items`, { per_page: 100 });
+    const hit = items.find((it) => it.content && (it.content.id === pr.id || it.content.html_url === pr.html_url));
+    if (!hit) throw e;
+    itemId = hit.id;
+  }
+  await octokit.request(`PATCH ${base}/items/${itemId}`, { fields: [{ id: field.id, value: option.id }] });
+  core.info(`看板已更新：PR #${pr.number} → ${column}`);
+}
+
 async function sendTelegram(text, { token, chatId, fetchImpl = fetch, core }) {
   if (!token || !chatId) {
     core.info('没有配置 TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID，跳过推送。');
@@ -160,7 +262,7 @@ function buildMessage({ pr, newLabel, merged, closed, assignments, summary }) {
   return [line, summary, pr.html_url].filter(Boolean).join('\n');
 }
 
-async function run({ github, context, core, env = process.env }) {
+async function run({ github, context, core, env = process.env, getOctokit }) {
   const { owner, repo } = context.repo;
   const payload = context.payload;
   const number = payload.pull_request ? payload.pull_request.number : payload.issue.number;
@@ -220,22 +322,24 @@ async function run({ github, context, core, env = process.env }) {
     github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 }),
     github.paginate(github.rest.pulls.listCommits, { owner, repo, pull_number: number, per_page: 100 }),
   ]);
-  const enteredAt = {};
-  for (const e of events) {
-    if (e.event === 'labeled' && STAGE_LABELS.includes(e.label.name)) enteredAt[e.label.name] = e.created_at;
-  }
   const now = new Date().toISOString();
-  for (const l of current) if (!enteredAt[l]) enteredAt[l] = now;
-  if (!enteredAt['阶段:1-起稿']) enteredAt['阶段:1-起稿'] = pr.created_at;
+  const entries = events
+    .filter((e) => e.event === 'labeled' && STAGE_LABELS.includes(e.label.name))
+    .map((e) => ({ label: e.label.name, at: e.created_at }));
+  // 这次运行刚加的标签，事件列表里可能还查不到。
+  const latest = current[current.length - 1];
+  if (latest && (!entries.length || entries[entries.length - 1].label !== latest)) entries.push({ label: latest, at: now });
+  if (!entries.some((e) => e.label === '阶段:1-起稿')) entries.unshift({ label: '阶段:1-起稿', at: pr.created_at });
 
   const merged = !!pr.merged_at;
   const closed = pr.state === 'closed';
   const assignments = parseAssignments(pr.body);
+  const timeline = computeTimeline(entries, pr.merged_at || pr.closed_at || now);
   const body = renderCard({
     current: current[current.length - 1] || null,
     merged, closed,
     mergedAt: pr.merged_at, closedAt: pr.closed_at,
-    enteredAt, commits: commits.length, reviews, comments, assignments, tz,
+    timeline, commits: commits.length, reviews, comments, assignments, tz,
   });
 
   // 4. 更新或创建置顶卡片（同一条评论反复编辑）。
@@ -246,7 +350,24 @@ async function run({ github, context, core, env = process.env }) {
     await github.rest.issues.createComment({ owner, repo, issue_number: number, body });
   }
 
-  // 5. 推送。
+  // 5. 同步 Projects 看板（配置了 RELAY_PROJECT_TOKEN 和 RELAY_PROJECT_NUMBER 才做，失败不影响其他步骤）。
+  if (env.RELAY_PROJECT_TOKEN && env.RELAY_PROJECT_NUMBER && getOctokit) {
+    const column = boardColumnFor({ current: current[current.length - 1] || null, merged, closed });
+    if (column) {
+      try {
+        await syncProject({
+          octokit: getOctokit(env.RELAY_PROJECT_TOKEN),
+          projectOwner: env.RELAY_PROJECT_OWNER || owner,
+          projectNumber: env.RELAY_PROJECT_NUMBER,
+          pr, column, core,
+        });
+      } catch (e) {
+        core.warning(`看板同步失败：${e.status || ''} ${e.message}`);
+      }
+    }
+  }
+
+  // 6. 推送。
   const finished = context.eventName === 'pull_request' && payload.action === 'closed';
   if (notifyLabel || finished) {
     const text = buildMessage({ pr, newLabel: notifyLabel, merged, closed: finished && !merged, assignments, summary });
@@ -255,4 +376,4 @@ async function run({ github, context, core, env = process.env }) {
 }
 
 module.exports = run;
-module.exports._test = { parseSignal, parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER };
+module.exports._test = { boardColumnFor, pickOption, syncProject, computeTimeline, formatDuration, parseSignal, parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER };

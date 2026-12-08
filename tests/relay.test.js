@@ -114,3 +114,88 @@ test('完整流程：合并时推送', async () => {
     ['阶段:5-待拍板'], { state: 'closed', merged_at: '2026-12-09T08:00:00Z' });
   assert.match(messages[0], /✅ PR #42「加登录页」 已合并/);
 });
+
+test('formatDuration', () => {
+  assert.strictEqual(T.formatDuration(20 * 1000), '不到 1 分钟');
+  assert.strictEqual(T.formatDuration(38 * 60000), '38 分钟');
+  assert.strictEqual(T.formatDuration(80 * 60000), '1 小时 20 分');
+  assert.strictEqual(T.formatDuration(26 * 3600000), '1 天 2 小时');
+});
+
+test('computeTimeline：累计用时、改稿轮数', () => {
+  const at = (m) => new Date(Date.UTC(2026, 11, 9, 2, m)).toISOString();
+  const tl = T.computeTimeline([
+    { label: '阶段:1-起稿', at: at(0) },
+    { label: '阶段:2-一审', at: at(30) },
+    { label: '阶段:3-改稿', at: at(40) },
+    { label: '阶段:2-一审', at: at(50) },
+    { label: '阶段:3-改稿', at: at(55) },
+    { label: '阶段:3-改稿', at: at(56) }, // 重复标签不算新一轮
+    { label: '阶段:4-二审', at: at(70) },
+  ], at(100));
+  assert.strictEqual(tl.spent['阶段:1-起稿'], 30 * 60000);
+  assert.strictEqual(tl.spent['阶段:2-一审'], 15 * 60000);
+  assert.strictEqual(tl.spent['阶段:3-改稿'], 25 * 60000);
+  assert.strictEqual(tl.visits['阶段:3-改稿'], 2);
+  assert.strictEqual(tl.total, 100 * 60000);
+});
+
+test('renderCard 显示用时和改稿轮数', () => {
+  const at = (m) => new Date(Date.UTC(2026, 11, 9, 2, m)).toISOString();
+  const timeline = T.computeTimeline([
+    { label: '阶段:1-起稿', at: at(0) }, { label: '阶段:2-一审', at: at(30) },
+    { label: '阶段:3-改稿', at: at(40) }, { label: '阶段:4-二审', at: at(90) },
+  ], at(120));
+  const card = T.renderCard({ current: '阶段:4-二审', merged: false, closed: false, timeline, commits: 3, reviews: [], comments: [],
+    assignments: T.parseAssignments(TEMPLATE), tz: 'Asia/Shanghai' });
+  assert.match(card, /✅ \| 起稿 \| Claude \| 12-09 10:00 开始 · 用时 30 分钟 · 3 个提交 \|/);
+  assert.match(card, /🔄 \| 二审 \| Gemini \| 12-09 11:30 开始 · 已用 30 分钟 · 0 条意见 · 进行中 \|/);
+  assert.match(card, /⏱️ 已进行 2 小时，改稿 1 轮/);
+});
+
+test('boardColumnFor / pickOption', () => {
+  assert.strictEqual(T.boardColumnFor({ current: '阶段:5-待拍板' }), '待拍板');
+  assert.strictEqual(T.boardColumnFor({ current: '阶段:3-改稿' }), '改稿');
+  assert.strictEqual(T.boardColumnFor({ current: '阶段:5-待拍板', merged: true }), '完成');
+  assert.strictEqual(T.boardColumnFor({ current: '阶段:2-一审', closed: true }), '已关闭');
+  const field = { options: [{ id: 'a', name: { raw: '完成' } }, { id: 'b', name: '一审' }] };
+  assert.strictEqual(T.pickOption(field, '一审').id, 'b');
+  assert.strictEqual(T.pickOption(field, '已关闭').id, 'a');
+  assert.strictEqual(T.pickOption(field, '二审'), null);
+});
+
+function fakeProjectOctokit({ fields, addFails = false, items = [] }) {
+  const calls = [];
+  return {
+    calls,
+    paginate: async (route) => (route.includes('/fields') ? fields : items),
+    request: async (route, params) => {
+      calls.push([route, params]);
+      if (route.startsWith('POST') && route.endsWith('/items')) {
+        if (addFails) { const e = new Error('exists'); e.status = 422; throw e; }
+        return { data: { id: 900 } };
+      }
+      if (route.startsWith('POST') && route.endsWith('/fields')) {
+        return { data: { id: 77, name: '接力阶段', data_type: 'single_select', options: params.single_select_options.map((o, i) => ({ id: `o${i}`, name: { raw: o.name } })) } };
+      }
+      return { data: {} };
+    },
+  };
+}
+const quietCore = { info() {}, warning() {} };
+const PR = { id: 555, number: 7, html_url: 'https://x/pr/7' };
+
+test('syncProject：已有“接力阶段”字段，加入看板并移列', async () => {
+  const o = fakeProjectOctokit({ fields: [{ id: 5, name: '接力阶段', data_type: 'single_select', options: [{ id: 'x2', name: { raw: '二审' } }] }] });
+  await T.syncProject({ octokit: o, projectOwner: 'QianmoNai', projectNumber: 3, pr: PR, column: '二审', core: quietCore });
+  assert.deepStrictEqual(o.calls[0], ['POST /users/QianmoNai/projectsV2/3/items', { type: 'PullRequest', id: 555 }]);
+  assert.deepStrictEqual(o.calls[1], ['PATCH /users/QianmoNai/projectsV2/3/items/900', { fields: [{ id: 5, value: 'x2' }] }]);
+});
+
+test('syncProject：没有字段时自动创建；PR 已在看板里时复用条目', async () => {
+  const o = fakeProjectOctokit({ fields: [{ id: 1, name: 'Status', data_type: 'single_select', options: [{ id: 's', name: 'Todo' }] }],
+    addFails: true, items: [{ id: 321, content: { id: 555 } }] });
+  await T.syncProject({ octokit: o, projectOwner: 'QianmoNai', projectNumber: 3, pr: PR, column: '一审', core: quietCore });
+  assert.strictEqual(o.calls[0][0], 'POST /users/QianmoNai/projectsV2/3/fields');
+  assert.deepStrictEqual(o.calls[2], ['PATCH /users/QianmoNai/projectsV2/3/items/321', { fields: [{ id: 77, value: 'o1' }] }]);
+});
