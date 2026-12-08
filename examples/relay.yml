@@ -1,0 +1,25 @@
+name: relay
+
+# 多 AI 接力流程：自动换阶段、更新 PR 里的进度卡片、推送 Telegram。
+# 逻辑在 QianmoNai/agent-relay-board 里维护，这里只负责触发。
+on:
+  pull_request:
+    types: [opened, reopened, labeled, unlabeled, synchronize, edited, closed]
+  pull_request_review:
+    types: [submitted]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: relay-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    uses: QianmoNai/agent-relay-board/.github/workflows/relay-reusable.yml@main
+    secrets: inherit

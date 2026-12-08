@@ -40,21 +40,43 @@
 
 ## 自动化（relay Action）
 
-文件：`.github/workflows/relay.yml` + `.github/scripts/relay.js`
+**AI 怎么发信号**：在评论或 review 的**第一行**写前缀加结论，用谁的账号发都行。
 
-**会自动做的事**
+| 谁 | 第一行写 | 效果 |
+|---|---|---|
+| 写手 | `[Claude·写] 完成` | 起稿 → 一审；改稿 → 二审 |
+| 一审 | `[Codex·审] 通过` | 一审 → 二审 |
+| 一审 | `[Codex·审] 需要修改` | 一审 → 改稿 |
+| 二审 | `[Gemini·审] 通过` 或 `需要修改` | 二审 → 待拍板 |
+| 审稿逐条意见 | `[Codex·审] 第 3 行……` | 不换阶段，只计入意见数 |
+
+**其他自动规则**
 - PR 开出时没有阶段标签 → 自动加 `阶段:1-起稿`
-- 手动加某个阶段标签 → 自动去掉其他阶段标签，只保留这一个
-- 处于 `阶段:2-一审` 时有人提交 review：“通过”进入 `阶段:4-二审`，“要求修改”或“留意见”进入 `阶段:3-改稿`
-- 处于 `阶段:4-二审` 时有人提交 review → 进入 `阶段:5-待拍板`
-- 仓库主人自己提交的 review 不会触发自动换阶段
-- 每次有变化都更新 PR 里的进度卡片；换阶段、合并、关闭时推送 Telegram
+- 手动加某个阶段标签 → 自动去掉其他阶段标签
+- 正式 review 的“Approve / Request changes”状态优先于文字结论；只留意见的 review 按“需要修改”处理
+- 没有前缀的 review：别人提交的照样算数；仓库主人自己提交的视为拍板，不触发
+- 任何评论、提交、标签变化都会刷新进度卡片；换阶段、合并、关闭时推送 Telegram
 
-**负责方从哪来**：读 PR 描述里“本轮分工”表格，改表格就能换人。审稿意见数按评论前缀 `[名字·审]` 统计。
+**负责方从哪来**：读 PR 描述里“本轮分工”表格，改表格就能换人。
 
-**时区**：卡片里的时间默认按 `Asia/Shanghai`，在 workflow 的 `RELAY_TZ` 里改。
+**注意**：来自 fork 的 PR 拿不到 Secrets，不会推送。
 
-**注意**：起稿 → 一审、改稿 → 二审 这两步需要手动改标签（AI 在评论里说“写完了”之后，由它或你把标签换掉）。来自 fork 的 PR 拿不到 Secrets，不会推送。
+## 接入其他仓库
+
+逻辑只在本仓库维护，其他仓库引用即可，以后升级不用逐个改。
+
+1. 把 [`examples/relay.yml`](examples/relay.yml) 复制到目标仓库的 `.github/workflows/relay.yml`
+2. 运行 `scripts/init-labels.sh 目标owner/目标仓库` 建阶段标签
+3. （可选）把 `.github/pull_request_template.md` 复制过去
+4. 在目标仓库配置 `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID` 两个 Secret
+
+时区默认 `Asia/Shanghai`，可在调用处加 `with: { timezone: ... }` 修改。
+
+## 开发
+
+- 逻辑：`.github/scripts/relay.js`；可复用 workflow：`.github/workflows/relay-reusable.yml`
+- 测试：`node --test tests/*.test.js`，PR 上自动运行
+- 注意：合并到 main 后，所有接入的仓库立刻用上新版本，改动前先跑测试
 
 ## 配置 Telegram 推送
 
