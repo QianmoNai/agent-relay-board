@@ -94,7 +94,8 @@ function renderCard(state) {
     const first = timeline.firstAt[s.label];
     if (icon !== '⬜' && first) parts.push(`${formatTime(first, tz)} 开始`);
     if (s.key === '拍板' && merged) parts.length = 0;
-    if (timeline.spent[s.label] !== undefined && !(s.key === '拍板' && merged)) {
+    if (icon === '✅' && timeline.spent[s.label] === undefined && !(s.key === '拍板' && merged)) parts.push('跳过');
+    if (icon !== '⬜' && timeline.spent[s.label] !== undefined && !(s.key === '拍板' && merged)) {
       parts.push(`${icon === '🔄' ? '已用' : '用时'} ${formatDuration(timeline.spent[s.label])}`);
     }
     if (s.key === '改稿' && (timeline.visits[s.label] || 0) > 1) parts.push(`共 ${timeline.visits[s.label]} 轮`);
@@ -138,11 +139,22 @@ function parseSignal(body) {
 
 // 根据事件决定要不要自动换阶段。返回 { next, who } 或 null。
 // 输入：kind = 'opened' | 'review' | 'comment'；body；reviewState（仅 review）；actorIsOwner。
-function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner }) {
+const sameAgent = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
+
+// 当前阶段应该由谁发言（读“本轮分工”）。拍板阶段不需要。
+function expectedAgent(currentLabel, assignments) {
+  const key = { '阶段:1-起稿': '起稿', '阶段:2-一审': '一审', '阶段:3-改稿': '改稿', '阶段:4-二审': '二审' }[currentLabel];
+  return key && assignments ? assignments[key] : null;
+}
+
+function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner, assignments }) {
   if (kind === 'opened') return currentLabel ? null : { next: '阶段:1-起稿', who: null };
   if (kind !== 'review' && kind !== 'comment') return null;
 
   const sig = parseSignal(body);
+  // 带前缀的信号必须来自当前阶段的负责人。否则会出现：一审的人重复发一次结论，被当成二审结论。
+  const expected = expectedAgent(currentLabel, assignments);
+  if (sig && expected && !sameAgent(sig.agent, expected)) return null;
 
   // 写手宣布完成：起稿 → 一审，改稿 → 二审。
   if (sig && sig.role === 'writer' && sig.verdict === 'done') {
@@ -294,7 +306,9 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
   if (context.eventName === 'pull_request_review' && payload.action === 'submitted') kind = 'review';
   if (comment && payload.action === 'created') kind = 'comment';
   const actor = (review || comment || {}).user;
+  const assignments = parseAssignments(pr.body);
   const decision = decideTransition({
+    assignments,
     kind,
     currentLabel,
     body: (review || comment || {}).body,
@@ -333,7 +347,6 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
 
   const merged = !!pr.merged_at;
   const closed = pr.state === 'closed';
-  const assignments = parseAssignments(pr.body);
   const timeline = computeTimeline(entries, pr.merged_at || pr.closed_at || now);
   const body = renderCard({
     current: current[current.length - 1] || null,
