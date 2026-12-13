@@ -6,11 +6,10 @@ const run = require('../.github/scripts/relay.js');
 const T = run._test;
 const TEMPLATE = fs.readFileSync(path.join(__dirname, '../.github/pull_request_template.md'), 'utf8');
 
-test('parseAssignments：写手和多个审稿人', () => {
-  assert.deepStrictEqual(T.parseAssignments(TEMPLATE), { writer: ['Claude'], reviewers: ['Codex', 'Gemini'] });
-  assert.deepStrictEqual(T.parseAssignments('| 审稿 | Gemini |').reviewers, ['Gemini']);
-  assert.deepStrictEqual(T.parseAssignments('| 审稿 | Codex 或 Gemini |').reviewers, ['Codex', 'Gemini']);
-  assert.deepStrictEqual(T.parseAssignments(''), { writer: ['Claude'], reviewers: ['Codex', 'Gemini'] });
+test('parseAssignments：只做展示，默认任意 AI', () => {
+  assert.deepStrictEqual(T.parseAssignments(TEMPLATE), { 起稿: '任意 AI', 审稿: '任意 AI', 改稿: '任意 AI' });
+  assert.strictEqual(T.parseAssignments('| 审稿 | Codex / Gemini |').审稿, 'Codex / Gemini');
+  assert.strictEqual(T.parseAssignments('').改稿, '任意 AI');
 });
 
 test('formatTime / formatDuration', () => {
@@ -29,7 +28,7 @@ test('parseSignal 识别前缀和结论', () => {
 });
 
 const A = T.parseAssignments(TEMPLATE);
-const d = (o) => T.decideTransition({ actorIsOwner: true, assignments: A, ...o });
+const d = (o) => T.decideTransition({ actorIsOwner: true, ...o });
 
 test('完整循环：起稿 → 审稿 → 改稿 → 审稿 → 待拍板', () => {
   assert.strictEqual(d({ kind: 'opened', currentLabel: null }).next, '阶段:1-起稿');
@@ -41,10 +40,17 @@ test('完整循环：起稿 → 审稿 → 改稿 → 审稿 → 待拍板', () 
   assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Gemini·审] 通过' }).next, '阶段:4-待拍板');
 });
 
-test('Codex 或 Gemini 任意一个审都算；分工表外的人不算', () => {
-  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[codex·审] 通过' }).next, '阶段:4-待拍板');
-  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Claude·审] 通过' }), null);
-  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:1-起稿', body: '[Codex·写] 完成' }), null);
+test('任何 AI 都能起稿、审稿、改稿', () => {
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:1-起稿', body: '[Codex·写] 完成' }).next, '阶段:2-审稿');
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Claude·审] 需要修改', lastWriter: 'Codex' }).next, '阶段:3-改稿');
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:3-改稿', body: '[Gemini·写] 完成' }).next, '阶段:2-审稿');
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[DeepSeek·审] 通过', lastWriter: 'Gemini' }).next, '阶段:4-待拍板');
+});
+
+test('不能审自己刚写完的稿（不区分大小写）', () => {
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Claude·审] 通过', lastWriter: 'claude' }), null);
+  assert.strictEqual(d({ kind: 'review', currentLabel: '阶段:2-审稿', body: '[Claude·审] 需要修改', reviewState: 'commented', lastWriter: 'Claude' }), null);
+  assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Codex·审] 通过', lastWriter: 'Claude' }).next, '阶段:4-待拍板');
 });
 
 test('待拍板：重复的“通过”不动；再有人提“需要修改”就回到改稿', () => {
@@ -83,12 +89,22 @@ test('卡片：按轮次列出每段经历、谁审的、结论和用时', () =>
     { at: at(80), sig: T.parseSignal('[Gemini·审] 第 2 行'), kind: 'comment' },
   ];
   const card = T.renderCard({ current: '阶段:2-审稿', merged: false, closed: false, runs, signals, commits: 3, assignments: A, tz: 'Asia/Shanghai' });
-  assert.match(card, /🔄 当前：审稿（Codex \/ Gemini）/);
+  assert.match(card, /🔄 当前：审稿（任意 AI）/);
   assert.match(card, /\| ✅ \| 1 \| 起稿 \| Claude \| 12-09 10:00 \| 30 分钟 \| 完成 · 3 个提交 \|/);
   assert.match(card, /\| ✅ \| 1 \| 审稿 \| Codex \| 12-09 10:30 \| 15 分钟 \| 需要修改（2 条意见） \|/);
   assert.match(card, /\| ✅ \| 2 \| 改稿 \| Claude \| 12-09 10:45 \| 30 分钟 \| 完成 \|/);
-  assert.match(card, /\| 🔄 \| 2 \| 审稿 \| Codex \/ Gemini \| 12-09 11:15 \| 已用 15 分钟 \| 进行中 \|/);
+  assert.match(card, /\| 🔄 \| 2 \| 审稿 \| 任意 AI \| 12-09 11:15 \| 已用 15 分钟 \| 进行中 \|/);
   assert.match(card, /⏱️ 已进行 1 小时 30 分，审稿 2 次，改稿 1 轮/);
+});
+
+test('卡片：自己审自己的发言不计入结论', () => {
+  const runs = T.computeRuns([{ label: '阶段:1-起稿', at: at(0) }, { label: '阶段:2-审稿', at: at(10) }], at(20));
+  const signals = [
+    { at: at(9), sig: T.parseSignal('[Claude·写] 完成'), kind: 'comment' },
+    { at: at(12), sig: T.parseSignal('[Claude·审] 通过'), kind: 'comment' },
+  ];
+  const card = T.renderCard({ current: '阶段:2-审稿', merged: false, closed: false, runs, signals, commits: 1, assignments: A, tz: 'Asia/Shanghai' });
+  assert.match(card, /\| 🔄 \| 1 \| 审稿 \| 任意 AI \| .* \| 进行中 \|/);
 });
 
 test('卡片：待拍板和合并', () => {
@@ -141,8 +157,8 @@ test('完整流程：评论“完成”进入审稿、更新卡片、推送', as
     ['阶段:1-起稿']);
   assert.deepStrictEqual(calls.slice(0, 2), [['remove', '阶段:1-起稿'], ['add', '阶段:2-审稿']]);
   assert.strictEqual(calls[2][0], 'create');
-  assert.match(calls[2][1], /🔄 当前：审稿（Codex \/ Gemini）/);
-  assert.match(messages[0], /进入审稿（Codex \/ Gemini）\nClaude 表示已完成/);
+  assert.match(calls[2][1], /🔄 当前：审稿（任意 AI）/);
+  assert.match(messages[0], /进入审稿（任意 AI）\nClaude 表示已完成/);
 });
 
 test('完整流程：审稿通过时推送“等你决定合并”', async () => {
@@ -212,4 +228,12 @@ test('syncProject：没有字段时自动创建；PR 已在看板里时复用条
   await T.syncProject({ octokit: o, projectOwner: 'QianmoNai', projectNumber: 3, pr: PR, column: '审稿', core: quietCore });
   assert.strictEqual(o.calls[0][0], 'POST /users/QianmoNai/projectsV2/3/fields');
   assert.deepStrictEqual(o.calls[2], ['PATCH /users/QianmoNai/projectsV2/3/items/321', { fields: [{ id: 77, value: 'o1' }] }]);
+});
+
+test('完整流程：写手用评论说完成后又自己发审稿结论，不换阶段', async () => {
+  const { calls, messages } = await simulate('issue_comment',
+    { action: 'created', issue: { number: 42, pull_request: {} }, comment: { id: 99, body: '[Claude·审] 通过', user: { login: 'QianmoNai' } } },
+    ['阶段:2-审稿'], { comments: [{ id: 5, created_at: '2026-12-09T02:10:00Z', body: '[Claude·写] 完成' }, { id: 99, created_at: '2026-12-09T02:20:00Z', body: '[Claude·审] 通过' }] });
+  assert.ok(!calls.some((c) => c[0] === 'add'));
+  assert.strictEqual(messages.length, 0);
 });
