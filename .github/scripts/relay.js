@@ -18,32 +18,24 @@ const normalizeLabel = (l) => LEGACY_LABELS[l] || l;
 const isStageLabel = (l) => STAGE_LABELS.includes(normalizeLabel(l));
 const stageOf = (label) => STAGES.find((s) => s.label === normalizeLabel(label)) || null;
 
-const DEFAULT_ASSIGNMENTS = { writer: ['Claude'], reviewers: ['Codex', 'Gemini'] };
+// 分工表只用来显示“谁负责”，不限制谁能发言：任何 AI 都可以起稿、审稿、改稿。
+const ANY_AI = '任意 AI';
+const DEFAULT_ASSIGNMENTS = { 起稿: ANY_AI, 审稿: ANY_AI, 改稿: ANY_AI };
 
-function splitNames(cell) {
-  return cell.split(/\s*(?:[\/、,，|]|或|or)\s*/i).map((x) => x.trim()).filter(Boolean);
-}
-
-// 从 PR 描述里的“本轮分工”表格读出写手和审稿人，读不到就用默认值。
-// 写手取“起稿/改稿”行，审稿人取“审稿”行（可以写多个，如 `Codex / Gemini`，任意一个审都算）。
+// 从 PR 描述里的“本轮分工”表格读出各阶段写的人（只做展示），读不到就是“任意 AI”。
 function parseAssignments(body) {
-  const writer = new Set();
-  const reviewers = new Set();
+  const result = { ...DEFAULT_ASSIGNMENTS };
   for (const line of (body || '').split('\n')) {
     const m = line.match(/^\s*\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*$/);
     if (!m || /^-+$/.test(m[2]) || m[2] === '负责方') continue;
-    if (/起稿|改稿|写手/.test(m[1])) splitNames(m[2]).forEach((n) => writer.add(n));
-    else if (/审/.test(m[1])) splitNames(m[2]).forEach((n) => reviewers.add(n));
+    const key = ['起稿', '审稿', '改稿'].find((k) => m[1].includes(k));
+    if (key) result[key] = m[2];
   }
-  return {
-    writer: writer.size ? [...writer] : DEFAULT_ASSIGNMENTS.writer,
-    reviewers: reviewers.size ? [...reviewers] : DEFAULT_ASSIGNMENTS.reviewers,
-  };
+  return result;
 }
 
 const sameAgent = (a, b) => (a || '').trim().toLowerCase() === (b || '').trim().toLowerCase();
-const inList = (name, list) => list.some((n) => sameAgent(n, name));
-const whoFor = (stage, assignments) => (stage.role === 'writer' ? assignments.writer : assignments.reviewers).join(' / ');
+const whoFor = (stage, assignments) => (stage.key === '待拍板' ? '你' : (assignments || DEFAULT_ASSIGNMENTS)[stage.key] || ANY_AI);
 
 function formatTime(iso, tz) {
   if (!iso) return '';
@@ -88,17 +80,16 @@ function reviewVerdict({ sig, kind, reviewState }) {
 }
 
 // 根据事件决定要不要自动换阶段。返回 { next, who, verdict } 或 null。
-// kind = 'opened' | 'review' | 'comment'。
-function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner, assignments }) {
+// kind = 'opened' | 'review' | 'comment'；lastWriter = 最近一次说“完成”的写手（用来防止自己审自己）。
+function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner, lastWriter }) {
   if (kind === 'opened') return currentLabel ? null : { next: '阶段:1-起稿', who: null };
   if (kind !== 'review' && kind !== 'comment') return null;
-  const a = assignments || DEFAULT_ASSIGNMENTS;
   const cur = normalizeLabel(currentLabel);
   const sig = parseSignal(body);
 
-  // 写手（必须是分工表里的写手）完成：起稿 / 改稿 → 审稿。
+  // 任何 AI 写完都可以：起稿 / 改稿 → 审稿。
   if (sig && sig.role === 'writer') {
-    if (sig.verdict !== 'done' || !inList(sig.agent, a.writer)) return null;
+    if (sig.verdict !== 'done') return null;
     if (cur === '阶段:1-起稿' || cur === '阶段:3-改稿') return { next: '阶段:2-审稿', who: sig.agent };
     return null;
   }
@@ -107,7 +98,7 @@ function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner,
   if (cur !== '阶段:2-审稿' && cur !== '阶段:4-待拍板') return null;
   let who = null;
   if (sig && sig.role === 'reviewer') {
-    if (!inList(sig.agent, a.reviewers)) return null; // 只认分工表里的审稿人
+    if (lastWriter && sameAgent(sig.agent, lastWriter)) return null; // 不能审自己刚写完的稿
     who = sig.agent;
   } else if (sig || kind !== 'review' || actorIsOwner) {
     return null; // 没有前缀时，只认别人（如审稿机器人）提交的正式 review，主人自己的不算
@@ -135,19 +126,19 @@ function computeRuns(entries, endIso) {
 
 // signals: [{ at, sig, kind, reviewState }]，所有带前缀的评论和 review。
 // 每段审稿经历里：结论 = 段内最后一条审稿人结论；意见数 = 段内该审稿人带前缀的发言数。
-function describeRun(run, signals, assignments) {
+function describeRun(run, signals, assignments, lastWriterBefore) {
   const t = (iso) => new Date(iso).getTime();
   const inRun = signals.filter((x) => t(x.at) >= t(run.at) - 5000 && t(x.at) <= t(run.until) + 5000);
   const stage = stageOf(run.label);
   if (stage.key === '待拍板') {
-    const back = inRun.filter((x) => x.sig.role === 'reviewer' && inList(x.sig.agent, assignments.reviewers) && reviewVerdict(x) === 'change').pop();
+    const back = inRun.filter((x) => x.sig.role === 'reviewer' && reviewVerdict(x) === 'change').pop();
     return { who: '你', result: back ? `${back.sig.agent} 又提出需要修改` : '' };
   }
   if (stage.role === 'writer') {
-    const done = inRun.filter((x) => x.sig.role === 'writer' && x.sig.verdict === 'done' && inList(x.sig.agent, assignments.writer)).pop();
+    const done = inRun.filter((x) => x.sig.role === 'writer' && x.sig.verdict === 'done').pop();
     return { who: done ? done.sig.agent : whoFor(stage, assignments), result: done ? '完成' : '' };
   }
-  const reviewerSignals = inRun.filter((x) => x.sig.role === 'reviewer' && inList(x.sig.agent, assignments.reviewers));
+  const reviewerSignals = inRun.filter((x) => x.sig.role === 'reviewer' && !(lastWriterBefore && sameAgent(x.sig.agent, lastWriterBefore)));
   const verdicts = reviewerSignals.filter((x) => reviewVerdict(x));
   const last = verdicts.pop();
   if (!last) return { who: whoFor(stage, assignments), result: '' };
@@ -160,12 +151,14 @@ function describeRun(run, signals, assignments) {
 function renderCard(state) {
   const { runs, merged, closed, assignments, tz } = state;
   let round = 0;
+  let lastWriter = null;
   const rows = runs.map((r, i) => {
     const stage = stageOf(r.label);
     if (stage.key === '起稿' || stage.key === '改稿') round += 1;
     const last = i === runs.length - 1;
     const live = last && !merged && !closed;
-    const d = describeRun(r, state.signals, assignments);
+    const d = describeRun(r, state.signals, assignments, lastWriter);
+    if (stage.role === 'writer' && d.result === '完成') lastWriter = d.who;
     let result = d.result;
     if (stage.key === '起稿' && !result) result = live ? '' : '完成';
     if (stage.key === '起稿') result = [result, `${state.commits} 个提交`].filter(Boolean).join(' · ');
@@ -183,7 +176,7 @@ function renderCard(state) {
   let status;
   if (merged) status = `✅ ${formatTime(state.mergedAt, tz)} 已合并`;
   else if (closed) status = `⛔ ${formatTime(state.closedAt, tz)} 已关闭，未合并`;
-  else if (cur) status = `🔄 当前：${cur.key}（${cur.key === '待拍板' ? '你' : whoFor(cur, assignments)}）`;
+  else if (cur) status = `🔄 当前：${cur.key}（${whoFor(cur, assignments)}）`;
   else status = '⚠️ 当前没有阶段标签';
 
   return [
@@ -325,8 +318,17 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
   if (comment && payload.action === 'created') kind = 'comment';
   const actor = (review || comment || {}).user;
   const assignments = parseAssignments(pr.body);
+  // 最近一次说“完成”的写手，用来防止自己审自己。
+  const prior = [
+    ...(await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 })).map((c) => ({ at: c.created_at, body: c.body, id: c.id })),
+    ...(await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number, per_page: 100 })).map((r) => ({ at: r.submitted_at, body: r.body, id: r.id })),
+  ].filter((x) => x.id !== ((review || comment || {}).id))
+    .map((x) => ({ at: x.at, sig: parseSignal(x.body) }))
+    .filter((x) => x.sig && x.sig.role === 'writer' && x.sig.verdict === 'done')
+    .sort((x, y) => new Date(x.at) - new Date(y.at));
+  const lastWriter = prior.length ? prior[prior.length - 1].sig.agent : null;
   const decision = decideTransition({
-    assignments,
+    lastWriter,
     kind,
     currentLabel,
     body: (review || comment || {}).body,
@@ -412,4 +414,4 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
 }
 
 module.exports = run;
-module.exports._test = { boardColumnFor, pickOption, syncProject, computeRuns, describeRun, formatDuration, parseSignal, parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER, normalizeLabel };
+module.exports._test = { ANY_AI, boardColumnFor, pickOption, syncProject, computeRuns, describeRun, formatDuration, parseSignal, parseAssignments, renderCard, decideTransition, buildMessage, formatTime, sendTelegram, CARD_MARKER, normalizeLabel };
