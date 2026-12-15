@@ -13,6 +13,10 @@ on:
         description: 使用 agent-relay-board 的哪个分支或标签
         type: string
         default: main
+      allow-self-review:
+        description: 是否允许同一个 AI 审自己刚写完的稿（false 时忽略写手自己的审稿结论）
+        type: boolean
+        default: true
     secrets:
       TELEGRAM_BOT_TOKEN:
         required: false
@@ -40,6 +44,7 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RELAY_TZ: ${{ inputs.timezone }}
+          RELAY_ALLOW_SELF_REVIEW: ${{ inputs.allow-self-review }}
           # 看板：在调用方仓库的 Settings → Variables 里配置 RELAY_PROJECT_NUMBER（可选 RELAY_PROJECT_OWNER）
           RELAY_PROJECT_TOKEN: ${{ secrets.RELAY_PROJECT_TOKEN }}
           RELAY_PROJECT_NUMBER: ${{ vars.RELAY_PROJECT_NUMBER }}

@@ -80,7 +80,8 @@ function reviewVerdict({ sig, kind, reviewState }) {
 }
 
 // 根据事件决定要不要自动换阶段。返回 { next, who, verdict } 或 null。
-// kind = 'opened' | 'review' | 'comment'；lastWriter = 最近一次说“完成”的写手（用来防止自己审自己）。
+// kind = 'opened' | 'review' | 'comment'；lastWriter = 最近一次说“完成”的写手。
+// 默认允许自己审自己；只有关掉 allow-self-review 时才传 lastWriter，忽略写手自己的审稿结论。
 function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner, lastWriter }) {
   if (kind === 'opened') return currentLabel ? null : { next: '阶段:1-起稿', who: null };
   if (kind !== 'review' && kind !== 'comment') return null;
@@ -98,7 +99,7 @@ function decideTransition({ kind, currentLabel, body, reviewState, actorIsOwner,
   if (cur !== '阶段:2-审稿' && cur !== '阶段:4-待拍板') return null;
   let who = null;
   if (sig && sig.role === 'reviewer') {
-    if (lastWriter && sameAgent(sig.agent, lastWriter)) return null; // 不能审自己刚写完的稿
+    if (lastWriter && sameAgent(sig.agent, lastWriter)) return null; // 关掉自审时：不能审自己刚写完的稿
     who = sig.agent;
   } else if (sig || kind !== 'review' || actorIsOwner) {
     return null; // 没有前缀时，只认别人（如审稿机器人）提交的正式 review，主人自己的不算
@@ -149,7 +150,7 @@ function describeRun(run, signals, assignments, lastWriterBefore) {
 
 // state: { current, merged, closed, mergedAt, closedAt, runs, signals, commits, assignments, tz }
 function renderCard(state) {
-  const { runs, merged, closed, assignments, tz } = state;
+  const { runs, merged, closed, assignments, tz, allowSelfReview = true } = state;
   let round = 0;
   let lastWriter = null;
   const rows = runs.map((r, i) => {
@@ -157,7 +158,7 @@ function renderCard(state) {
     if (stage.key === '起稿' || stage.key === '改稿') round += 1;
     const last = i === runs.length - 1;
     const live = last && !merged && !closed;
-    const d = describeRun(r, state.signals, assignments, lastWriter);
+    const d = describeRun(r, state.signals, assignments, allowSelfReview ? null : lastWriter);
     if (stage.role === 'writer' && d.result === '完成') lastWriter = d.who;
     let result = d.result;
     if (stage.key === '起稿' && !result) result = live ? '' : '完成';
@@ -290,6 +291,8 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
   const payload = context.payload;
   const number = payload.pull_request ? payload.pull_request.number : payload.issue.number;
   const tz = env.RELAY_TZ || 'Asia/Shanghai';
+  // 是否允许同一个 AI 审自己刚写完的稿。默认允许，设成 false 才禁止。
+  const allowSelfReview = String(env.RELAY_ALLOW_SELF_REVIEW || '').trim().toLowerCase() !== 'false';
 
   const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: number });
   const labels = pr.labels.map((l) => l.name);
@@ -318,7 +321,7 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
   if (comment && payload.action === 'created') kind = 'comment';
   const actor = (review || comment || {}).user;
   const assignments = parseAssignments(pr.body);
-  // 最近一次说“完成”的写手，用来防止自己审自己。
+  // 最近一次说“完成”的写手；关掉 allow-self-review 时用来防止自己审自己。
   const prior = [
     ...(await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: number, per_page: 100 })).map((c) => ({ at: c.created_at, body: c.body, id: c.id })),
     ...(await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: number, per_page: 100 })).map((r) => ({ at: r.submitted_at, body: r.body, id: r.id })),
@@ -328,7 +331,7 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
     .sort((x, y) => new Date(x.at) - new Date(y.at));
   const lastWriter = prior.length ? prior[prior.length - 1].sig.agent : null;
   const decision = decideTransition({
-    lastWriter,
+    lastWriter: allowSelfReview ? null : lastWriter,
     kind,
     currentLabel,
     body: (review || comment || {}).body,
@@ -377,7 +380,7 @@ async function run({ github, context, core, env = process.env, getOctokit }) {
     current: latest,
     merged, closed,
     mergedAt: pr.merged_at, closedAt: pr.closed_at,
-    runs, signals, commits: commits.length, assignments, tz,
+    runs, signals, commits: commits.length, assignments, tz, allowSelfReview,
   });
 
   // 4. 更新或创建置顶卡片（同一条评论反复编辑）。

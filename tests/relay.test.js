@@ -47,7 +47,7 @@ test('任何 AI 都能起稿、审稿、改稿', () => {
   assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[DeepSeek·审] 通过', lastWriter: 'Gemini' }).next, '阶段:4-待拍板');
 });
 
-test('不能审自己刚写完的稿（不区分大小写）', () => {
+test('关掉自审时，不能审自己刚写完的稿（不区分大小写）', () => {
   assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Claude·审] 通过', lastWriter: 'claude' }), null);
   assert.strictEqual(d({ kind: 'review', currentLabel: '阶段:2-审稿', body: '[Claude·审] 需要修改', reviewState: 'commented', lastWriter: 'Claude' }), null);
   assert.strictEqual(d({ kind: 'comment', currentLabel: '阶段:2-审稿', body: '[Codex·审] 通过', lastWriter: 'Claude' }).next, '阶段:4-待拍板');
@@ -97,13 +97,23 @@ test('卡片：按轮次列出每段经历、谁审的、结论和用时', () =>
   assert.match(card, /⏱️ 已进行 1 小时 30 分，审稿 2 次，改稿 1 轮/);
 });
 
-test('卡片：自己审自己的发言不计入结论', () => {
+test('卡片：默认允许自己审自己，结论照常计入', () => {
   const runs = T.computeRuns([{ label: '阶段:1-起稿', at: at(0) }, { label: '阶段:2-审稿', at: at(10) }], at(20));
   const signals = [
     { at: at(9), sig: T.parseSignal('[Claude·写] 完成'), kind: 'comment' },
     { at: at(12), sig: T.parseSignal('[Claude·审] 通过'), kind: 'comment' },
   ];
   const card = T.renderCard({ current: '阶段:2-审稿', merged: false, closed: false, runs, signals, commits: 1, assignments: A, tz: 'Asia/Shanghai' });
+  assert.match(card, /\| 🔄 \| 1 \| 审稿 \| Claude \| .* \| 通过（1 条意见） · 进行中 \|/);
+});
+
+test('卡片：关掉自审时，自己审自己的发言不计入结论', () => {
+  const runs = T.computeRuns([{ label: '阶段:1-起稿', at: at(0) }, { label: '阶段:2-审稿', at: at(10) }], at(20));
+  const signals = [
+    { at: at(9), sig: T.parseSignal('[Claude·写] 完成'), kind: 'comment' },
+    { at: at(12), sig: T.parseSignal('[Claude·审] 通过'), kind: 'comment' },
+  ];
+  const card = T.renderCard({ current: '阶段:2-审稿', merged: false, closed: false, runs, signals, commits: 1, assignments: A, tz: 'Asia/Shanghai', allowSelfReview: false });
   assert.match(card, /\| 🔄 \| 1 \| 审稿 \| 任意 AI \| .* \| 进行中 \|/);
 });
 
@@ -146,7 +156,7 @@ async function simulate(eventName, payload, prLabels, extra = {}) {
   const prev = global.fetch; global.fetch = fetchImpl;
   try {
     await run({ github, context: { repo: { owner: 'QianmoNai', repo: 'r' }, eventName, payload },
-      core: { info() {}, warning() {} }, env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c' } });
+      core: { info() {}, warning() {} }, env: { TELEGRAM_BOT_TOKEN: 't', TELEGRAM_CHAT_ID: 'c', ...(extra.env || {}) } });
   } finally { global.fetch = prev; }
   return { calls, messages };
 }
@@ -230,10 +240,19 @@ test('syncProject：没有字段时自动创建；PR 已在看板里时复用条
   assert.deepStrictEqual(o.calls[2], ['PATCH /users/QianmoNai/projectsV2/3/items/321', { fields: [{ id: 77, value: 'o1' }] }]);
 });
 
-test('完整流程：写手用评论说完成后又自己发审稿结论，不换阶段', async () => {
-  const { calls, messages } = await simulate('issue_comment',
-    { action: 'created', issue: { number: 42, pull_request: {} }, comment: { id: 99, body: '[Claude·审] 通过', user: { login: 'QianmoNai' } } },
-    ['阶段:2-审稿'], { comments: [{ id: 5, created_at: '2026-12-09T02:10:00Z', body: '[Claude·写] 完成' }, { id: 99, created_at: '2026-12-09T02:20:00Z', body: '[Claude·审] 通过' }] });
+const SELF_REVIEW = {
+  payload: { action: 'created', issue: { number: 42, pull_request: {} }, comment: { id: 99, body: '[Claude·审] 通过', user: { login: 'QianmoNai' } } },
+  comments: [{ id: 5, created_at: '2026-12-09T02:10:00Z', body: '[Claude·写] 完成' }, { id: 99, created_at: '2026-12-09T02:20:00Z', body: '[Claude·审] 通过' }],
+};
+
+test('完整流程：默认允许写手说完成后自己发审稿结论，进入待拍板', async () => {
+  const { calls } = await simulate('issue_comment', SELF_REVIEW.payload, ['阶段:2-审稿'], { comments: SELF_REVIEW.comments });
+  assert.ok(calls.some((c) => c[0] === 'add' && c[1] === '阶段:4-待拍板'));
+});
+
+test('完整流程：allow-self-review 为 false 时，写手自己发审稿结论不换阶段', async () => {
+  const { calls, messages } = await simulate('issue_comment', SELF_REVIEW.payload, ['阶段:2-审稿'],
+    { comments: SELF_REVIEW.comments, env: { RELAY_ALLOW_SELF_REVIEW: 'false' } });
   assert.ok(!calls.some((c) => c[0] === 'add'));
   assert.strictEqual(messages.length, 0);
 });
